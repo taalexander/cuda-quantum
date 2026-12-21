@@ -70,6 +70,8 @@ endif()
 option(CUDAQ_REALTIME_BUILD_TESTS
        "Generate build targets for the CUDAQ real-time unit tests"
        ${_cudaq_realtime_build_tests_default})
+option(CUDAQ_REALTIME_STREAMING_BENCHMARKS
+  "Build streaming_app and register its optional streaming sweeps" OFF)
 option(CUDAQ_REALTIME_BUILD_EXAMPLES
        "Generate build targets for the CUDAQ real-time example programs" ON)
 option(CUDAQ_REALTIME_ENABLE_HSB_TOOLS
@@ -221,6 +223,11 @@ install(FILES
 
 if (CUDAQ_REALTIME_BUILD_EXAMPLES)
   message(STATUS "RoCE/DOCA examples removed for RPC dispatch workflow.")
+endif()
+
+if (CUDAQ_REALTIME_STREAMING_BENCHMARKS AND
+    (NOT CUDAQ_REALTIME_BUILD_TESTS OR NOT TARGET cudaq-realtime))
+  message(FATAL_ERROR "streaming_app requires CUDA and CUDAQ_REALTIME_BUILD_TESTS=ON")
 endif()
 
 if (CUDAQ_REALTIME_BUILD_TESTS)

@@ -48,6 +48,50 @@ bash realtime/scripts/build_realtime.sh
 bash realtime/scripts/build_realtime.sh -c Debug -s
 ```
 
+## Measure streaming throughput in the build tree
+
+Build `streaming_app` to see whether a handler can keep up with samples
+sent on a fixed schedule. The tool measures how fast the caller posts
+samples, the handler processes them and the caller receives replies.
+It uses the two-process test server, runs from the build tree and defaults
+off. From the `realtime` directory, try one loopback trial with `udp` first.
+
+```bash
+cmake -S . -B build -G Ninja -DCUDAQ_REALTIME_BUILD_TESTS=ON \
+  -DCUDAQ_REALTIME_STREAMING_BENCHMARKS=ON
+cmake --build build --target streaming_app
+export CUDAQ_REALTIME_STREAMING_OUTPUT="$PWD/build/streaming"
+build/unittests/validation/streaming_app udp ring 1 16
+```
+
+The last two numbers request one sample every microsecond with up to 16
+unanswered calls. The limit counts from the oldest unanswered request.
+A later reply frees no capacity until that request completes. Omit both
+numbers to sweep 100, 20, 10, 5, 2 and 1 µs with 1, 3, 8, 16, 32 and 64
+calls allowed in flight. Choose `ring` or `unified`.
+With the HSB build and RoCE test endpoints configured, replace `udp` with
+`cpu_roce` or `gpu_roce`. Run `ctest --test-dir build -N -L streaming` to
+see which sweeps this build supports. The executable location follows
+`CMAKE_RUNTIME_OUTPUT_DIRECTORY` when set.
+
+Each sample carries five consecutive 32-bit words. Every tenth reply
+returns their group sum and a handler timestamp. The other nine replies
+acknowledge receipt. The tool checks request order, replies, sums and the
+server's final count. A timeout fails the run. A slow valid run still
+produces measurements.
+
+Each completed trial writes one `.csv` file in the selected directory or
+the current directory. Before startup, the tool clears previous files for the
+selected settings. It renames each `.part` file after the write succeeds.
+Use separate directories for concurrent runs or to keep results for comparison.
+
+The first 500 samples warm up the path. Use the next 2,000 for timing.
+The caller records the scheduled time (`due_ns`), the start of the call to
+`post()` (`post_ns`) and when it observes the reply (`reply_ns`). This timing
+includes building and publishing the request frame. Take differences between
+nonzero `handler_ns` values on the handler clock to measure progress across
+groups. These timestamps cannot establish when packets reached the NIC.
+
 ## Enable Holoscan Sensor Bridge Support
 
 [Holoscan Sensor Bridge](https://www.nvidia.com/en-us/technologies/holoscan-sensor-bridge/)

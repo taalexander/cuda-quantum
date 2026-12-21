@@ -62,3 +62,36 @@ if (TARGET validation_app AND TARGET cudaq-realtime-bridge-udp)
       --bridge $<TARGET_FILE:cudaq-realtime-bridge-udp>)
   set_tests_properties(validation_app_udp_contract PROPERTIES TIMEOUT 30)
 endif()
+
+# Keep the development sweep out of normal test runs. It uses the same
+# server generator as the two-process tests but has no GoogleTest dependency.
+if (CUDAQ_REALTIME_STREAMING_BENCHMARKS)
+  cudaq_realtime_add_test_server(streaming_host HOST_HANDLERS streaming_sum_host)
+  add_executable(streaming_app ../../validation/streaming_app.cpp)
+  target_link_libraries(streaming_app PRIVATE cudaq-realtime-handler-headers
+    cudaq-realtime-udp-transport Threads::Threads)
+  target_compile_definitions(streaming_app PRIVATE
+    STREAMING_HOST="$<TARGET_FILE:streaming_host>")
+  add_dependencies(streaming_app streaming_host)
+  set(transports udp)
+  if (TARGET cudaq-realtime-bridge-cpu-roce)
+    target_link_libraries(streaming_app PRIVATE cudaq-realtime-cpu-roce-transport)
+    target_compile_definitions(streaming_app PRIVATE STREAMING_CPU_ROCE)
+    list(APPEND transports cpu_roce)
+    if (TARGET cudaq-realtime-bridge-gpu-roce AND CUDAQ_REALTIME_TEST_SERVER_HAS_DEVICE_PATH)
+      cudaq_realtime_add_test_server(streaming_device DEVICE_HANDLERS streaming_sum_device)
+      target_compile_definitions(streaming_app PRIVATE
+        STREAMING_DEVICE="$<TARGET_FILE:streaming_device>")
+      add_dependencies(streaming_app streaming_device)
+      list(APPEND transports gpu_roce)
+    endif()
+  endif()
+  foreach(transport IN LISTS transports)
+    foreach(dispatch IN ITEMS ring unified)
+      add_test(NAME streaming_${transport}_${dispatch}
+        COMMAND streaming_app ${transport} ${dispatch})
+      set_tests_properties(streaming_${transport}_${dispatch}
+        PROPERTIES TIMEOUT 120 LABELS streaming RUN_SERIAL TRUE)
+    endforeach()
+  endforeach()
+endif()

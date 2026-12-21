@@ -31,18 +31,20 @@ target_include_directories(cudaq-realtime-handler-headers INTERFACE
   ${CUDAToolkit_INCLUDE_DIRS}
 )
 
-add_library(cudaq-realtime-handler-increment_host INTERFACE)
-target_sources(cudaq-realtime-handler-increment_host INTERFACE
-  ${CMAKE_CURRENT_SOURCE_DIR}/increment_host.cpp)
-target_link_libraries(cudaq-realtime-handler-increment_host INTERFACE
-  cudaq-realtime-handler-headers)
-
-# The device path needs a CUDA compiler, and the dispatch kernels of
-# libcudaq-realtime-dispatch.a to device-link the handlers with.
-if (TARGET cudaq-realtime-dispatch AND CMAKE_CUDA_COMPILER)
-  add_library(cudaq-realtime-handler-increment_device INTERFACE)
-  target_sources(cudaq-realtime-handler-increment_device INTERFACE
-    ${CMAKE_CURRENT_SOURCE_DIR}/increment_device.cu)
-  target_link_libraries(cudaq-realtime-handler-increment_device INTERFACE
+foreach(handler IN ITEMS increment streaming_sum)
+  add_library(cudaq-realtime-handler-${handler}_host INTERFACE)
+  target_sources(cudaq-realtime-handler-${handler}_host INTERFACE
+    ${CMAKE_CURRENT_SOURCE_DIR}/${handler}_host.cpp)
+  target_link_libraries(cudaq-realtime-handler-${handler}_host INTERFACE
     cudaq-realtime-handler-headers)
-endif()
+
+  # Device handlers need a CUDA compiler and the dispatch kernels in
+  # libcudaq-realtime-dispatch.a for device linking.
+  if (TARGET cudaq-realtime-dispatch AND CMAKE_CUDA_COMPILER)
+    add_library(cudaq-realtime-handler-${handler}_device INTERFACE)
+    target_sources(cudaq-realtime-handler-${handler}_device INTERFACE
+      ${CMAKE_CURRENT_SOURCE_DIR}/${handler}_device.cu)
+    target_link_libraries(cudaq-realtime-handler-${handler}_device INTERFACE
+      cudaq-realtime-handler-headers)
+  endif()
+endforeach()
