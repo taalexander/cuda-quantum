@@ -7,7 +7,7 @@
  ******************************************************************************/
 
 #include "handlers/handler_registry.h"
-#include "handlers/streaming_sum.h"
+#include "streaming_sum.h"
 #include <cstddef>
 
 namespace streaming_sum = cudaq::realtime::testing::streaming_sum;

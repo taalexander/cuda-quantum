@@ -6,7 +6,7 @@
  * the terms of the Apache License 2.0 which accompanies this distribution.    *
  ******************************************************************************/
 
-#include "handlers/streaming_sum.h"
+#include "sum/streaming_sum.h"
 #include "cudaq/realtime/testing/links/udp_link.h"
 #ifdef STREAMING_CPU_ROCE
 #include "cudaq/realtime/testing/links/cpu_roce_link.h"

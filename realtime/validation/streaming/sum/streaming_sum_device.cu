@@ -7,7 +7,7 @@
  ******************************************************************************/
 
 #include "handlers/handler_registry.h"
-#include "handlers/streaming_sum.h"
+#include "streaming_sum.h"
 #include "cudaq/realtime/device_code/device_code.h"
 #include <cstddef>
 #include <cuda_runtime.h>

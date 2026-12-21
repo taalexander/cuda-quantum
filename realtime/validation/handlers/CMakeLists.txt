@@ -31,10 +31,10 @@ target_include_directories(cudaq-realtime-handler-headers INTERFACE
   ${CUDAToolkit_INCLUDE_DIRS}
 )
 
-foreach(handler IN ITEMS increment streaming_sum)
+function(cudaq_realtime_add_handler handler source_dir)
   add_library(cudaq-realtime-handler-${handler}_host INTERFACE)
   target_sources(cudaq-realtime-handler-${handler}_host INTERFACE
-    ${CMAKE_CURRENT_SOURCE_DIR}/${handler}_host.cpp)
+    ${source_dir}/${handler}_host.cpp)
   target_link_libraries(cudaq-realtime-handler-${handler}_host INTERFACE
     cudaq-realtime-handler-headers)
 
@@ -43,8 +43,10 @@ foreach(handler IN ITEMS increment streaming_sum)
   if (TARGET cudaq-realtime-dispatch AND CMAKE_CUDA_COMPILER)
     add_library(cudaq-realtime-handler-${handler}_device INTERFACE)
     target_sources(cudaq-realtime-handler-${handler}_device INTERFACE
-      ${CMAKE_CURRENT_SOURCE_DIR}/${handler}_device.cu)
+      ${source_dir}/${handler}_device.cu)
     target_link_libraries(cudaq-realtime-handler-${handler}_device INTERFACE
       cudaq-realtime-handler-headers)
   endif()
-endforeach()
+endfunction()
+
+cudaq_realtime_add_handler(increment "${CMAKE_CURRENT_SOURCE_DIR}")
