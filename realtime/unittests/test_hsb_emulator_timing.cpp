@@ -205,4 +205,64 @@ TEST(HsbCapture, PreservesPacketBoundariesAndRejectsCaptureLoss) {
   EXPECT_THROW(capture::check_capture_extent(8191, 0, 0), std::runtime_error);
   EXPECT_THROW(capture::check_capture_extent(5, 0, 6), std::runtime_error);
 }
+
+TEST(HsbEmulatorTiming, RfsocTimerStartsAtAcceptedTransfer) {
+  using namespace std::chrono_literals;
+  timing::RfsocTimer timer{322};
+  const auto start = std::chrono::steady_clock::time_point{};
+  EXPECT_TRUE(timer.ready(start));
+  timer.accepted(start);
+  EXPECT_FALSE(timer.ready(start + 999ns));
+  EXPECT_TRUE(timer.ready(start + 1us));
+  // A busy endpoint postpones the second transfer. No reply is required.
+  timer.accepted(start + 4us);
+  EXPECT_FALSE(timer.ready(start + 4us));
+  EXPECT_TRUE(timer.ready(start + 5us));
+}
+
+TEST(HsbCapture, EmulatorEncodesLastValidByteOfEachBeat) {
+  for (unsigned length : {24u, 40u, 64u, 88u}) {
+    std::vector<std::uint8_t> frame(length);
+    frame.back() = 0x5a;
+    capture::CaptureDecoder decoder;
+    std::deque<Record> records;
+    for (unsigned i = 0; i < length; i += 64) {
+      auto beat = timing::capture_beat(frame.data() + i, length - i, 0);
+      decoder.append({beat.begin(), beat.end()}, records);
+    }
+    decoder.finish();
+    ASSERT_EQ(records.size(), 1u);
+    EXPECT_EQ(records.front().bytes, frame);
+  }
+}
+
+TEST(HsbEmulatorTiming, SinglePassDrainsDelayedCompletionsAndStopsOnCancel) {
+  unsigned posts = 0, completions = 0, replies = 0;
+  auto send = [&](unsigned i) {
+    EXPECT_EQ(i, posts);
+    ++posts;
+  };
+  auto complete = [&] {
+    if (posts < 3)
+      return false;
+    ++completions;
+    return true;
+  };
+  auto receive = [&](unsigned i) {
+    if (posts < 2)
+      return false;
+    EXPECT_EQ(i, replies);
+    ++replies;
+    return true;
+  };
+  timing::play_single_pass(3, 0, send, complete, receive, [] { return false; });
+  EXPECT_EQ(posts, 3u);
+  EXPECT_EQ(completions, 3u);
+  EXPECT_EQ(replies, 3u);
+  posts = 0;
+  EXPECT_THROW(timing::play_single_pass(3, 0, send, complete, receive,
+                                        [&] { return posts == 1; }),
+               std::runtime_error);
+  EXPECT_EQ(posts, 1u);
+}
 } // namespace

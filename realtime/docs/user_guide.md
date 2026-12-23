@@ -221,6 +221,22 @@ Request timestamp insertion follows the player's `ptp_bram_ena` enable bit.
 Software FPGA latency includes software transport and host scheduling overhead.
 The emulator logs its capture clock when playback starts.
 
+Use `realtime/validation/roce_test.sh --emulate-rfsoc` with the usual
+CPU or GPU connection options to run a single RFSoC playback pass.
+This selects `hsb_fpga_emulator --rfsoc`. The default `--emulate` path
+still waits for a reply and then delays before the next request.
+
+The [reference player](https://github.com/nvidia-holoscan/holoscan-sensor-bridge/blob/16c6d104fb989996c6e07239dd419c36a7f86289/fpga/nv_hsb_ip/data_gen/ram_player.sv#L247-L320)
+starts its timer after an accepted window. The emulator uses a successful
+RDMA post as the acceptance event and 322 timer ticks per microsecond.
+It captures replies in arrival order while sending subsequent windows.
+This models the ordering rules. Host timing cannot establish FPGA latency.
+
+Use 64-byte windows, at most 512 requests and a distinct remote slot
+for every request. This avoids reuse on a link without remote credits.
+Use a fresh emulator and service for each pass, including after a timeout
+or cancellation.
+
 Please refer to `hsb_fpga_playback.cpp` code in the [CUDA-Q repository](https://github.com/NVIDIA/cuda-quantum)
 for a sample of data generation tools.
 

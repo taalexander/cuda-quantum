@@ -7,22 +7,9 @@
  ******************************************************************************/
 
 /// @file hsb_fpga_emulator.cpp
-/// @brief Software FPGA emulator for HSB RPC testing.
-///
-/// Emulates the FPGA's role in the RPC pipeline:
-///   1. HSB UDP control plane server (register read/write)
-///   2. Playback BRAM (receives payloads from playback tool)
-///   3. RDMA transmit (sends RPC requests to bridge)
-///   4. RDMA receive (receives RPC responses from bridge)
-///   5. ILA capture RAM (stores responses for verification readback)
-///
-/// Three-tool workflow:
-///   1. Start this emulator (prints QP number)
-///   2. Start hsb_mock_decoder_bridge with --remote-qp=<emulator_qp>
-///   3. Start hsb_fpga_syndrome_playback --control-port=<port>
-///      with bridge's QP/RKEY/buffer-addr
-///
-/// The playback tool drives the emulator via UDP just as it would a real FPGA.
+/// @brief Emulate the FPGA's control registers, BRAM playback and ILA capture.
+/// The default player waits for each reply. With --rfsoc the programmed timer
+/// starts when the endpoint accepts a window, independently of replies.
 
 #include <algorithm>
 #include <atomic>
@@ -32,10 +19,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -74,17 +64,13 @@ static constexpr std::uint32_t DP_PAGE_LSB = 0x08;
 static constexpr std::uint32_t DP_PAGE_MSB = 0x0C;
 static constexpr std::uint32_t DP_PAGE_INC = 0x10;
 static constexpr std::uint32_t DP_MAX_BUFF = 0x14;
-static constexpr std::uint32_t DP_BUFFER_LENGTH = 0x18;
-
-// HIF register offsets (relative to hif_address)
-static constexpr std::uint32_t DP_VP_MASK = 0x0C;
-
 // Player registers
 static constexpr std::uint32_t PLAYER_BASE = 0x50000000;
 static constexpr std::uint32_t PLAYER_ENABLE = PLAYER_BASE + 0x04;
 static constexpr std::uint32_t PLAYER_TIMER = PLAYER_BASE + 0x08;
 static constexpr std::uint32_t PLAYER_WIN_SIZE = PLAYER_BASE + 0x0C;
 static constexpr std::uint32_t PLAYER_WIN_NUM = PLAYER_BASE + 0x10;
+static constexpr std::uint32_t PLAYER_SINGLE_PASS = 1u << 2;
 // ram_ena | ptp_bram_ena: continuously replay the programmed BRAM payload.
 static constexpr std::uint32_t PLAYER_ENABLE_LOOP = 0x00000009;
 // LOOP_STATS register map — must match hsb_fpga_syndrome_playback.cpp in the
@@ -116,7 +102,6 @@ static constexpr std::uint32_t ILA_CTRL = ILA_BASE + 0x00;
 static constexpr std::uint32_t ILA_STATUS = ILA_BASE + 0x80;
 static constexpr std::uint32_t ILA_SAMPLE_ADDR = ILA_BASE + 0x84;
 static constexpr std::uint32_t ILA_DATA_BASE = 0x40100000;
-static constexpr int ILA_NUM_BANKS = 19;
 static constexpr int ILA_W_ADDR = 13; // log2(8192 entries)
 static constexpr int ILA_BANK_STRIDE = 1 << (ILA_W_ADDR + 2); // 32768
 
@@ -352,7 +337,6 @@ public:
   void *data() const { return data_; }
   size_t size() const { return size_; }
   std::uint32_t lkey() const { return mr_ ? mr_->lkey : 0; }
-  std::uint32_t rkey() const { return mr_ ? mr_->rkey : 0; }
 
 private:
   void *data_ = nullptr;
@@ -364,79 +348,12 @@ private:
 // Emulated Register File
 //==============================================================================
 
-class RegisterFile {
-public:
-  void write(std::uint32_t addr, std::uint32_t value) {
-    std::lock_guard<std::mutex> lock(mu_);
-    regs_[addr] = value;
-  }
-
-  std::uint32_t read(std::uint32_t addr) const {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = regs_.find(addr);
-    return (it != regs_.end()) ? it->second : 0;
-  }
-
-  /// Batch write (for BRAM loading efficiency).
-  void write_batch(
-      const std::vector<std::pair<std::uint32_t, std::uint32_t>> &writes) {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (auto &[addr, val] : writes) {
-      regs_[addr] = val;
-    }
-  }
-
-  /// Read a range of contiguous 32-bit registers.
-  std::vector<std::uint32_t> read_range(std::uint32_t base_addr,
-                                        std::uint32_t count) const {
-    std::lock_guard<std::mutex> lock(mu_);
-    std::vector<std::uint32_t> result(count);
-    for (std::uint32_t i = 0; i < count; i++) {
-      auto it = regs_.find(base_addr + i * 4);
-      result[i] = (it != regs_.end()) ? it->second : 0;
-    }
-    return result;
-  }
-
-private:
-  mutable std::mutex mu_;
-  std::unordered_map<std::uint32_t, std::uint32_t> regs_;
-};
-
-//==============================================================================
-// RDMA Target Config (decoded from VP register writes)
-//==============================================================================
-
 struct RdmaTargetConfig {
   std::uint32_t qp_number = 0;
   std::uint32_t rkey = 0;
   std::uint64_t buffer_addr = 0;
   std::uint32_t page_inc = 0; // bytes
   std::uint32_t max_buff = 0; // max buffer index
-  std::uint32_t buffer_length = 0;
-
-  // Temporary storage for two-part address
-  std::uint32_t page_lsb = 0;
-  std::uint32_t page_msb = 0;
-
-  // Track whether key fields were explicitly set (buffer_addr=0 is valid
-  // when HSB uses IOVA with dmabuf).
-  bool qp_set = false;
-  bool rkey_set = false;
-
-  void update_addr() {
-    // HSB encodes: PAGE_LSB = addr >> 7, PAGE_MSB = addr >> 32
-    // Reconstruct: addr = (MSB << 32) | (LSB << 7)
-    buffer_addr = (static_cast<std::uint64_t>(page_msb) << 32) |
-                  (static_cast<std::uint64_t>(page_lsb) << 7);
-  }
-
-  bool is_complete() const {
-    // buffer_addr=0 is valid (HSB IOVA/dmabuf), so we only check
-    // that QP and RKEY were explicitly set.
-    return qp_set && rkey_set;
-  }
-
   void print() const {
     std::cout << "  RDMA Target Config:" << std::endl;
     std::cout << "    QP: 0x" << std::hex << qp_number << std::dec << std::endl;
@@ -448,6 +365,55 @@ struct RdmaTargetConfig {
   }
 };
 
+class RegisterFile {
+public:
+  void write(std::uint32_t addr, std::uint32_t value) {
+    std::lock_guard<std::mutex> lock(mu_);
+    regs_[addr] = value;
+  }
+
+  std::uint32_t read(std::uint32_t addr) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return read_locked(addr);
+  }
+
+  /// Batch write (for BRAM loading efficiency).
+  void write_batch(
+      const std::vector<std::pair<std::uint32_t, std::uint32_t>> &writes) {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto &[addr, val] : writes) {
+      regs_[addr] = val;
+    }
+  }
+
+  // The QP and key arrive before the ring geometry. Read a consistent
+  // snapshot after the trigger, including a possible zero base address.
+  RdmaTargetConfig target(std::uint32_t base) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto value = [&](std::uint32_t offset) {
+      return read_locked(base + offset);
+    };
+    return {value(DP_QP), value(DP_RKEY),
+            (std::uint64_t(value(DP_PAGE_MSB)) << 32) |
+                (std::uint64_t(value(DP_PAGE_LSB)) << 7),
+            value(DP_PAGE_INC) << 7, value(DP_MAX_BUFF)};
+  }
+
+  bool peer_configured(std::uint32_t base) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return regs_.count(base + DP_QP) && regs_.count(base + DP_RKEY);
+  }
+
+private:
+  std::uint32_t read_locked(std::uint32_t addr) const {
+    auto it = regs_.find(addr);
+    return (it != regs_.end()) ? it->second : 0;
+  }
+
+  mutable std::mutex mu_;
+  std::unordered_map<std::uint32_t, std::uint32_t> regs_;
+};
+
 //==============================================================================
 // UDP Control Plane Server
 //==============================================================================
@@ -455,13 +421,10 @@ struct RdmaTargetConfig {
 class ControlPlaneServer {
 public:
   ControlPlaneServer(std::uint16_t port, std::uint32_t vp_address,
-                     std::uint32_t hif_address, RegisterFile &regs)
-      : port_(port), vp_addr_(vp_address), hif_addr_(hif_address), regs_(regs) {
-  }
+                     RegisterFile &regs)
+      : port_(port), vp_addr_(vp_address), regs_(regs) {}
 
   ~ControlPlaneServer() { stop(); }
-
-  void set_my_qp(std::uint32_t qp) { my_qp_ = qp; }
 
   bool start() {
     fd_ = socket(AF_INET, SOCK_DGRAM, 0);
@@ -500,7 +463,7 @@ public:
   /// Block until RDMA config is complete or timeout.
   bool wait_for_config(int timeout_ms = 60000) {
     auto start = std::chrono::steady_clock::now();
-    while (!target_.is_complete() && !g_shutdown) {
+    while (!regs_.peer_configured(vp_addr_) && !g_shutdown) {
       auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now() - start)
                          .count();
@@ -508,14 +471,13 @@ public:
         return false;
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    return target_.is_complete();
+    return regs_.peer_configured(vp_addr_);
   }
 
-  const RdmaTargetConfig &target() const { return target_; }
+  RdmaTargetConfig target() const { return regs_.target(vp_addr_); }
 
   /// Check whether the player has been enabled.
   bool playback_triggered() const { return playback_triggered_.load(); }
-  void clear_playback_trigger() { playback_triggered_ = false; }
   bool player_enabled() const { return player_enable_.load() & 1; }
   bool player_loop_enabled() const {
     return player_enable_.load() == PLAYER_ENABLE_LOOP;
@@ -629,12 +591,9 @@ private:
       offset += 8;
     }
 
-    // Batch write to register file
     regs_.write_batch(batch);
 
-    // Process VP register updates
     for (auto &[addr, val] : batch) {
-      process_vp_update(addr, val);
       check_player_enable(addr, val);
     }
 
@@ -713,43 +672,7 @@ private:
 
   void process_register_write(std::uint32_t addr, std::uint32_t val) {
     regs_.write(addr, val);
-    process_vp_update(addr, val);
     check_player_enable(addr, val);
-  }
-
-  void process_vp_update(std::uint32_t addr, std::uint32_t val) {
-    // Check if this is a VP register (relative to vp_addr_)
-    if (addr < vp_addr_ || addr >= vp_addr_ + 0x100)
-      return;
-
-    std::uint32_t offset = addr - vp_addr_;
-    switch (offset) {
-    case DP_QP:
-      target_.qp_number = val;
-      target_.qp_set = true;
-      break;
-    case DP_RKEY:
-      target_.rkey = val;
-      target_.rkey_set = true;
-      break;
-    case DP_PAGE_LSB:
-      target_.page_lsb = val;
-      target_.update_addr();
-      break;
-    case DP_PAGE_MSB:
-      target_.page_msb = val;
-      target_.update_addr();
-      break;
-    case DP_PAGE_INC:
-      target_.page_inc = val << 7; // PAGES encoding: value * 128
-      break;
-    case DP_MAX_BUFF:
-      target_.max_buff = val;
-      break;
-    case DP_BUFFER_LENGTH:
-      target_.buffer_length = val;
-      break;
-    }
   }
 
   void check_player_enable(std::uint32_t addr, std::uint32_t val) {
@@ -763,13 +686,10 @@ private:
 
   std::uint16_t port_;
   std::uint32_t vp_addr_;
-  std::uint32_t hif_addr_;
   RegisterFile &regs_;
   int fd_ = -1;
   std::atomic<bool> running_{false};
   std::thread thread_;
-  std::uint32_t my_qp_ = 0;
-  RdmaTargetConfig target_;
   std::atomic<bool> playback_triggered_{false};
   std::atomic<std::uint32_t> player_enable_{0};
 };
@@ -792,7 +712,7 @@ reassemble_window(const RegisterFile &regs, std::uint32_t window_index,
     std::uint32_t sample_index = window_index * cycles_per_window + cycle;
     for (int bank = 0; bank < BRAM_NUM_BANKS; bank++) {
       std::uint32_t addr =
-          RAM_BASE + (bank << (BRAM_W_SAMPLE_ADDR + 2)) + (sample_index * 4);
+          RAM_BASE + bank * BRAM_BANK_STRIDE + (sample_index * 4);
       std::uint32_t val = regs.read(addr);
       // Store as little-endian (matching FPGA BRAM word order)
       size_t byte_offset = cycle * 64 + bank * 4;
@@ -821,53 +741,24 @@ cache_playback_windows(const RegisterFile &regs, std::uint32_t window_count,
 // ILA Capture Storage
 //==============================================================================
 
-/// Store a correction response into the ILA capture register file.
-/// The ILA stores each sample across 19 banks of 32-bit words (585 bits):
-///   Banks 0-15  = 512-bit AXI data bus (raw correction bytes)
-///   Bank 16     = control signals:
-///     bit 0 = tvalid (bit 512), bit 1 = tlast (bit 513),
-///     bits [8:2] = wr_tcnt (bits 520:514, 7-bit write transaction count)
-///   Bits [584:521] = software-monotonic receive timestamp, in the same
-///     seconds/nanoseconds encoding as the FPGA's PTP capture.
-static void store_ila_sample(RegisterFile &regs, std::uint32_t sample_index,
-                             const std::uint8_t *data, size_t data_len,
-                             std::uint64_t receive_timestamp) {
-  // Banks 0-15: 512-bit AXI data bus
-  for (int bank = 0; bank < 16; bank++) {
-    std::uint32_t addr =
-        ILA_DATA_BASE + (bank << (ILA_W_ADDR + 2)) + (sample_index * 4);
-    std::uint32_t val = 0;
-    size_t byte_offset = bank * 4;
-    if (byte_offset < data_len) {
-      size_t copy_len = std::min<size_t>(4, data_len - byte_offset);
-      memcpy(&val, data + byte_offset, copy_len);
-    }
-    regs.write(addr, val);
+/// Publish the sample count after writing all banks for a complete reply.
+static std::uint32_t store_ila_reply(RegisterFile &regs,
+                                     std::uint32_t sample_index,
+                                     const std::uint8_t *data, size_t data_len,
+                                     std::uint64_t receive_timestamp) {
+  for (size_t i = 0; i < data_len; i += 64) {
+    // The capture reader treats the maximum pointer value as overflow.
+    if (sample_index >= (1u << ILA_W_ADDR) - 1)
+      throw std::runtime_error("ILA capture full");
+    const auto words = cudaq::realtime::testing::hsb::capture_beat(
+        data + i, data_len - i, receive_timestamp);
+    for (unsigned bank = 0; bank < words.size(); ++bank)
+      regs.write(ILA_DATA_BASE + bank * ILA_BANK_STRIDE + sample_index * 4,
+                 words[bank]);
+    ++sample_index;
   }
-
-  const auto timestamp_words =
-      cudaq::realtime::testing::hsb::ila_timestamp_words(receive_timestamp);
-
-  // Bank 16: control signals and the low 23 bits of the timestamp.
-  {
-    std::uint32_t ctrl_addr =
-        ILA_DATA_BASE + (16 << (ILA_W_ADDR + 2)) + (sample_index * 4);
-    std::uint32_t ctrl_val = timestamp_words[0];
-    ctrl_val |= (1u << 0); // tvalid (bit 512)
-    ctrl_val |= (1u << 1); // tlast  (bit 513)
-    ctrl_val |= (1u << 2); // wr_tcnt = 1 (bits 514+, value 1 in 7-bit field)
-    regs.write(ctrl_addr, ctrl_val);
-  }
-
-  // Banks 17-18: remaining software-monotonic timestamp bits.
-  for (int bank = 17; bank < ILA_NUM_BANKS; bank++) {
-    std::uint32_t addr =
-        ILA_DATA_BASE + (bank << (ILA_W_ADDR + 2)) + (sample_index * 4);
-    regs.write(addr, timestamp_words[bank - 16]);
-  }
-
-  // Update sample count
-  regs.write(ILA_SAMPLE_ADDR, sample_index + 1);
+  regs.write(ILA_SAMPLE_ADDR, sample_index);
+  return sample_index;
 }
 
 //==============================================================================
@@ -880,7 +771,7 @@ struct EmulatorArgs {
   std::uint16_t control_port = 8193;
   std::string bridge_ip = ""; // Bridge IP (for GID, auto-detect if empty)
   std::uint32_t vp_address = 0x1000;
-  std::uint32_t hif_address = 0x0800;
+  bool rfsoc = false;
   size_t page_size = 256; // Default slot size for responses RX
 };
 
@@ -894,8 +785,9 @@ static void print_usage(const char *prog) {
       << "  --port=N              UDP control plane port (default: 8193)\n"
       << "  --bridge-ip=ADDR      Bridge tool IP for GID (default: auto)\n"
       << "  --vp-address=ADDR     VP register base (default: 0x1000)\n"
-      << "  --hif-address=ADDR    HIF register base (default: 0x0800)\n"
+      << "  --hif-address=ADDR    Accepted for compatibility\n"
       << "  --page-size=N         Slot size for correction RX (default: 256)\n"
+      << "  --rfsoc               Run one timer-driven RFSoC BRAM pass\n"
       << "  --help                Show this help\n";
 }
 
@@ -914,15 +806,41 @@ static EmulatorArgs parse_args(int argc, char *argv[]) {
     else if (arg.find("--vp-address=") == 0)
       args.vp_address = std::stoul(arg.substr(13), nullptr, 0);
     else if (arg.find("--hif-address=") == 0)
-      args.hif_address = std::stoul(arg.substr(14), nullptr, 0);
+      (void)std::stoul(arg.substr(14), nullptr,
+                       0); // Accepted for compatibility.
     else if (arg.find("--page-size=") == 0)
       args.page_size = std::stoull(arg.substr(12));
+    else if (arg == "--rfsoc")
+      args.rfsoc = true;
     else if (arg == "--help" || arg == "-h") {
       print_usage(argv[0]);
       exit(0);
     }
   }
   return args;
+}
+
+static std::uint32_t reply_id(const std::uint8_t *data, std::size_t size) {
+  using namespace cudaq::realtime;
+  if (size < sizeof(RPCResponse))
+    throw std::runtime_error("Short RPC reply (" + std::to_string(size) +
+                             " bytes)");
+  RPCResponse response{};
+  std::memcpy(&response, data, sizeof(response));
+  // Forwarding echoes the request, which shares the response's ID offset.
+  static_assert(offsetof(RPCHeader, request_id) ==
+                offsetof(RPCResponse, request_id));
+  if (response.magic == RPC_MAGIC_REQUEST ||
+      (response.magic == RPC_MAGIC_RESPONSE && response.status == 0 &&
+       response.result_len <= size - sizeof(response)))
+    return response.request_id;
+
+  throw std::runtime_error("Invalid RPC reply for request " +
+                           std::to_string(response.request_id) + " (magic " +
+                           std::to_string(response.magic) + ", status " +
+                           std::to_string(response.status) + ", result_len " +
+                           std::to_string(response.result_len) + ", received " +
+                           std::to_string(size) + " bytes)");
 }
 
 //==============================================================================
@@ -955,9 +873,16 @@ int main(int argc, char *argv[]) {
     }
     std::cout << "  GID index: " << rdma.get_gid_index() << std::endl;
 
+    // Reserve one send and receive buffer per possible single-beat window.
+    const unsigned buffers =
+        args.rfsoc ? 1u << BRAM_W_SAMPLE_ADDR : NUM_BUFFERS;
+    if (!args.page_size || args.page_size > UINT32_MAX ||
+        args.page_size > SIZE_MAX / buffers)
+      throw std::invalid_argument("Invalid RDMA slot size");
+
     // TX buffer for outgoing syndromes
     RdmaBuffer tx_buffer;
-    if (!tx_buffer.allocate(rdma, NUM_BUFFERS * args.page_size)) {
+    if (!tx_buffer.allocate(rdma, buffers * args.page_size)) {
       std::cerr << "ERROR: Failed to allocate TX buffer" << std::endl;
       return 1;
     }
@@ -965,25 +890,28 @@ int main(int argc, char *argv[]) {
     // RX buffer for incoming responses (same page_size as bridge for
     // symmetry)
     RdmaBuffer rx_buffer;
-    if (!rx_buffer.allocate(rdma, NUM_BUFFERS * args.page_size)) {
+    if (!rx_buffer.allocate(rdma, buffers * args.page_size)) {
       std::cerr << "ERROR: Failed to allocate RX buffer" << std::endl;
       return 1;
     }
 
-    // Create CQs and QP
-    ibv_cq *tx_cq = rdma.create_cq(NUM_BUFFERS * 2);
-    ibv_cq *rx_cq = rdma.create_cq(NUM_BUFFERS * 2);
+    // Destroy the QP before its queues and registered buffers on every exit.
+    using Queue = std::unique_ptr<ibv_cq, decltype(&ibv_destroy_cq)>;
+    Queue tx_cq(rdma.create_cq(buffers * 2), ibv_destroy_cq);
+    Queue rx_cq(rdma.create_cq(buffers * 2), ibv_destroy_cq);
     if (!tx_cq || !rx_cq) {
       std::cerr << "ERROR: Failed to create CQs" << std::endl;
       return 1;
     }
 
-    ibv_qp *qp = rdma.create_qp(tx_cq, rx_cq, NUM_BUFFERS, NUM_BUFFERS);
+    std::unique_ptr<ibv_qp, decltype(&ibv_destroy_qp)> qp(
+        rdma.create_qp(tx_cq.get(), rx_cq.get(), buffers, buffers),
+        ibv_destroy_qp);
     if (!qp) {
       std::cerr << "ERROR: Failed to create QP" << std::endl;
       return 1;
     }
-    if (!rdma.qp_to_init(qp)) {
+    if (!rdma.qp_to_init(qp.get())) {
       std::cerr << "ERROR: Failed to set QP to INIT" << std::endl;
       return 1;
     }
@@ -999,9 +927,7 @@ int main(int argc, char *argv[]) {
     std::cout << "\n[2/4] Starting control plane server..." << std::endl;
 
     RegisterFile regs;
-    ControlPlaneServer server(args.control_port, args.vp_address,
-                              args.hif_address, regs);
-    server.set_my_qp(qp->qp_num);
+    ControlPlaneServer server(args.control_port, args.vp_address, regs);
 
     if (!server.start()) {
       std::cerr << "ERROR: Failed to start control plane server" << std::endl;
@@ -1024,8 +950,7 @@ int main(int argc, char *argv[]) {
       return 1;
     }
 
-    auto &target = server.target();
-    target.print();
+    const auto peer = server.target();
 
     // Connect QP to bridge
     ibv_gid remote_gid{};
@@ -1050,29 +975,30 @@ int main(int argc, char *argv[]) {
       }
     }
 
-    std::cout << "  Connecting QP to bridge QP 0x" << std::hex
-              << target.qp_number << std::dec << "..." << std::endl;
+    std::cout << "  Connecting QP to bridge QP 0x" << std::hex << peer.qp_number
+              << std::dec << "..." << std::endl;
 
-    if (!rdma.qp_to_rtr(qp, remote_gid, target.qp_number, 0)) {
+    if (!rdma.qp_to_rtr(qp.get(), remote_gid, peer.qp_number, 0)) {
       std::cerr << "ERROR: Failed QP -> RTR" << std::endl;
       return 1;
     }
-    if (!rdma.qp_to_rts(qp, 0)) {
+    if (!rdma.qp_to_rts(qp.get(), 0)) {
       std::cerr << "ERROR: Failed QP -> RTS" << std::endl;
       return 1;
     }
     std::cout << "  QP connected!" << std::endl;
 
     // Post receive WQEs for responses
-    for (size_t i = 0; i < NUM_BUFFERS; i++) {
+    for (size_t i = 0; i < buffers; i++) {
       void *addr =
           static_cast<std::uint8_t *>(rx_buffer.data()) + (i * args.page_size);
-      if (!rdma.post_recv(qp, i, addr, args.page_size, rx_buffer.lkey())) {
+      if (!rdma.post_recv(qp.get(), i, addr, args.page_size,
+                          rx_buffer.lkey())) {
         std::cerr << "ERROR: Failed to post receive WQE " << i << std::endl;
         return 1;
       }
     }
-    std::cout << "  Posted " << NUM_BUFFERS << " receive WQEs" << std::endl;
+    std::cout << "  Posted " << buffers << " receive WQEs" << std::endl;
 
     //==========================================================================
     // [4/4] Wait for playback trigger, then run
@@ -1102,6 +1028,25 @@ int main(int argc, char *argv[]) {
       return 1;
     }
 
+    const auto target = server.target();
+    if (target.qp_number != peer.qp_number || target.rkey != peer.rkey)
+      throw std::runtime_error("RDMA peer changed during setup");
+    target.print();
+    if (args.rfsoc) {
+      // The playback tool programs one 64-byte beat per request. The peer
+      // advertises no credits, so use each remote slot at most once.
+      // The immediate field reserves 12 bits for the slot index.
+      if (!(regs.read(PLAYER_ENABLE) & PLAYER_SINGLE_PASS) || win_size != 64 ||
+          win_num > buffers || win_num - 1 > target.max_buff ||
+          target.max_buff >= 4096 || !target.page_inc || args.page_size < 64)
+        throw std::runtime_error(
+            "RFSoC playback requires a single pass of 64-byte windows, "
+            "one per BRAM entry and remote slot. Got " +
+            std::to_string(win_num) + " windows of " +
+            std::to_string(win_size) + " bytes and " +
+            std::to_string(target.max_buff + 1ULL) + " remote slots");
+    }
+
     const auto playback_windows =
         cache_playback_windows(regs, win_num, cycles_per_window);
 
@@ -1126,9 +1071,106 @@ int main(int argc, char *argv[]) {
     std::uint32_t rdma_page_size =
         (target.page_inc > 0) ? target.page_inc : args.page_size;
     std::uint32_t num_pages = target.max_buff + 1;
+    if (!num_pages || playback_windows.front().size() > args.page_size ||
+        playback_windows.front().size() > rdma_page_size ||
+        (num_pages - 1ULL) * rdma_page_size > UINT64_MAX - target.buffer_addr)
+      throw std::runtime_error("Invalid remote ring geometry");
 
     std::cout << "\n=== Starting syndrome transmission ===" << std::endl;
     std::cout << "  Capture clock: host monotonic" << std::endl;
+
+    const auto send_window = [&](std::uint64_t playback_index) {
+      std::uint32_t remote_slot =
+          static_cast<std::uint32_t>(playback_index % num_pages);
+      std::uint32_t local_slot =
+          static_cast<std::uint32_t>(playback_index % buffers);
+
+      const auto &payload = playback_windows[playback_index % win_num];
+
+      // Copy before stamping so a replay leaves the BRAM image intact.
+      std::uint8_t *tx_addr = static_cast<std::uint8_t *>(tx_buffer.data()) +
+                              (local_slot * args.page_size);
+      const auto copy_len = payload.size();
+      memcpy(tx_addr, payload.data(), copy_len);
+
+      std::uint64_t remote_addr =
+          target.buffer_addr + (std::uint64_t(remote_slot) * rdma_page_size);
+      if (server.ptp_enabled())
+        cudaq::realtime::testing::hsb::stamp_request(
+            tx_addr, copy_len,
+            cudaq::realtime::testing::hsb::monotonic_timestamp());
+      return rdma.post_rdma_write_imm(qp.get(), playback_index, tx_addr,
+                                      copy_len, tx_buffer.lkey(), remote_addr,
+                                      target.rkey, remote_slot);
+    };
+
+    if (args.rfsoc) {
+      // Each receive has a dedicated buffer. Defer register writes and
+      // validation until all replies arrive to avoid delaying sends.
+      struct Capture {
+        const std::uint8_t *data;
+        std::uint32_t length;
+        std::uint64_t timestamp;
+      };
+      std::vector<Capture> replies(win_num);
+      auto poll = [&](ibv_cq *cq, ibv_wc &wc) {
+        const int n = rdma.poll_cq(cq, &wc);
+        if (n < 0 || (n && wc.status != IBV_WC_SUCCESS))
+          throw std::runtime_error(n < 0 ? "Completion poll failed"
+                                         : ibv_wc_status_str(wc.status));
+        return n != 0;
+      };
+      auto receive = [&](unsigned index) {
+        ibv_wc wc{};
+        if (!poll(rx_cq.get(), wc))
+          return false;
+        const auto timestamp =
+            cudaq::realtime::testing::hsb::monotonic_timestamp();
+        if (wc.wr_id >= buffers || !wc.byte_len || wc.byte_len > args.page_size)
+          throw std::runtime_error("Invalid RFSoC receive completion");
+        replies[index] = {static_cast<const std::uint8_t *>(rx_buffer.data()) +
+                              wc.wr_id * args.page_size,
+                          wc.byte_len, timestamp};
+        return true;
+      };
+      cudaq::realtime::testing::hsb::play_single_pass(
+          win_num, timer,
+          [&](unsigned i) {
+            if (!send_window(i))
+              throw std::runtime_error("RFSoC RDMA write failed");
+          },
+          [&] {
+            ibv_wc wc{};
+            return poll(tx_cq.get(), wc);
+          },
+          receive, [&] { return g_shutdown || !server.player_enabled(); });
+
+      std::unordered_set<std::uint32_t> pending;
+      for (const auto &window : playback_windows) {
+        cudaq::realtime::RPCHeader request{};
+        std::memcpy(&request, window.data(), sizeof(request));
+        pending.insert(request.request_id);
+      }
+      unsigned captured = 0;
+      for (const auto &reply : replies) {
+        if (ila_armed) {
+          captured = store_ila_reply(regs, captured, reply.data, reply.length,
+                                     reply.timestamp);
+        }
+        const auto id = reply_id(reply.data, reply.length);
+        if (!pending.erase(id))
+          throw std::runtime_error(
+              "Unexpected or duplicate RFSoC reply for request " +
+              std::to_string(id));
+      }
+      std::cout << "RFSoC playback complete: " << win_num << " windows, "
+                << replies.size() << " replies" << std::endl;
+      // Keep serving readback and control writes until the launcher stops us.
+      // ILA DONE denotes a full capture, not the end of the pass.
+      while (!g_shutdown)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      return 0;
+    }
 
     const auto start_time = std::chrono::high_resolution_clock::now();
     std::uint64_t windows_sent = 0;
@@ -1150,29 +1192,7 @@ int main(int argc, char *argv[]) {
         const std::uint64_t playback_index = windows_sent++;
         std::uint32_t window =
             static_cast<std::uint32_t>(playback_index % win_num);
-        std::uint32_t remote_slot =
-            static_cast<std::uint32_t>(playback_index % num_pages);
-        std::uint32_t local_slot =
-            static_cast<std::uint32_t>(playback_index % NUM_BUFFERS);
-
-        const auto &payload = playback_windows[window];
-
-        // Copy to RDMA TX buffer slot (local buffer has NUM_BUFFERS slots)
-        std::uint8_t *tx_addr = static_cast<std::uint8_t *>(tx_buffer.data()) +
-                                (local_slot * rdma_page_size);
-        size_t copy_len = std::min<size_t>(payload.size(), rdma_page_size);
-        memcpy(tx_addr, payload.data(), copy_len);
-
-        // RDMA WRITE to bridge's ring buffer (remote has num_pages slots)
-        std::uint64_t remote_addr =
-            target.buffer_addr + (remote_slot * rdma_page_size);
-        if (server.ptp_enabled())
-          cudaq::realtime::testing::hsb::stamp_request(
-              tx_addr, copy_len,
-              cudaq::realtime::testing::hsb::monotonic_timestamp());
-        if (!rdma.post_rdma_write_imm(qp, playback_index, tx_addr, copy_len,
-                                      tx_buffer.lkey(), remote_addr,
-                                      target.rkey, remote_slot)) {
+        if (!send_window(playback_index)) {
           std::cerr << "ERROR: RDMA WRITE failed for window " << window
                     << std::endl;
           send_errors++;
@@ -1190,7 +1210,7 @@ int main(int argc, char *argv[]) {
         auto t0 = std::chrono::steady_clock::now();
         while (!send_ok && !g_shutdown) {
           ibv_wc wc;
-          int n = rdma.poll_cq(tx_cq, &wc, 1);
+          int n = rdma.poll_cq(tx_cq.get(), &wc, 1);
           if (n > 0) {
             send_ok = (wc.status == IBV_WC_SUCCESS);
             if (!send_ok) {
@@ -1235,7 +1255,7 @@ int main(int argc, char *argv[]) {
           }
 
           ibv_wc wc;
-          int n = rdma.poll_cq(rx_cq, &wc, 1);
+          int n = rdma.poll_cq(rx_cq.get(), &wc, 1);
           if (n > 0) {
             if (wc.status == IBV_WC_SUCCESS) {
               const auto receive_timestamp =
@@ -1247,40 +1267,24 @@ int main(int argc, char *argv[]) {
               std::uint8_t *resp_data =
                   static_cast<std::uint8_t *>(rx_buffer.data()) +
                   (rx_slot * args.page_size);
-              if (wc.byte_len < sizeof(cudaq::realtime::RPCHeader)) {
-                std::cerr << "ERROR: Short RPC response for window " << window
+              try {
+                reply_id(resp_data, wc.byte_len);
+              } catch (const std::runtime_error &error) {
+                std::cerr << "ERROR: Window " << window << ": " << error.what()
                           << std::endl;
-                response_failures++;
-              } else {
-                cudaq::realtime::RPCHeader header{};
-                std::memcpy(&header, resp_data, sizeof(header));
-                if (header.magic == cudaq::realtime::RPC_MAGIC_RESPONSE) {
-                  cudaq::realtime::RPCResponse response{};
-                  std::memcpy(&response, resp_data, sizeof(response));
-                  if (response.status != 0) {
-                    std::cerr << "ERROR: Failed RPC response for window "
-                              << window << " (status=" << response.status << ")"
-                              << std::endl;
-                    response_failures++;
-                  }
-                } else if (header.magic != cudaq::realtime::RPC_MAGIC_REQUEST) {
-                  std::cerr << "ERROR: Failed RPC response for window "
-                            << window << " (magic=0x" << std::hex
-                            << header.magic << std::dec << ")" << std::endl;
-                  response_failures++;
-                }
+                ++response_failures;
               }
 
               // Store in ILA capture if armed
               if (ila_armed) {
-                store_ila_sample(regs, window, resp_data, wc.byte_len,
-                                 receive_timestamp);
+                store_ila_reply(regs, window, resp_data,
+                                std::min(wc.byte_len, 64u), receive_timestamp);
               }
 
               // Re-post receive WQE
               void *rx_addr = static_cast<std::uint8_t *>(rx_buffer.data()) +
                               (rx_slot * args.page_size);
-              rdma.post_recv(qp, rx_slot, rx_addr, args.page_size,
+              rdma.post_recv(qp.get(), rx_slot, rx_addr, args.page_size,
                              rx_buffer.lkey());
             } else {
               std::cerr << "ERROR: Recv CQE error: "
@@ -1398,9 +1402,6 @@ int main(int argc, char *argv[]) {
 
     // Cleanup
     server.stop();
-    ibv_destroy_qp(qp);
-    ibv_destroy_cq(tx_cq);
-    ibv_destroy_cq(rx_cq);
 
     if (send_errors == 0 && recv_timeouts == 0 && response_failures == 0 &&
         responses_received == windows_sent) {

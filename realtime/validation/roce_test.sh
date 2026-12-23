@@ -43,6 +43,7 @@ set -euo pipefail
 # ============================================================================
 
 EMULATE=false
+EMULATOR_ARGS=()
 DO_BUILD=false
 DO_SETUP_NETWORK=false
 DO_RUN=true
@@ -95,6 +96,7 @@ Usage: roce_test.sh [options]
 
 Modes:
   --emulate              Use FPGA emulator (3-tool mode, no FPGA needed)
+  --emulate-rfsoc        Emulate a timer-driven single pass with distinct slots
                          Default: FPGA mode (2-tool, requires real FPGA)
 
 Actions:
@@ -161,6 +163,7 @@ select_backend() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --emulate)          EMULATE=true ;;
+        --emulate-rfsoc)    EMULATE=true; EMULATOR_ARGS=(--rfsoc) ;;
         --build)            DO_BUILD=true ;;
         --setup-network)    DO_SETUP_NETWORK=true ;;
         --no-run)           DO_RUN=false ;;
@@ -524,7 +527,7 @@ do_run() {
         # Start emulator
         echo "--- Starting emulator ---"
         > "$EMULATOR_LOG"
-        "$emulator_bin" \
+        "$emulator_bin" "${EMULATOR_ARGS[@]}" \
             --device="$IB_DEVICE" \
             --port="$CONTROL_PORT" \
             --bridge-ip="$BRIDGE_IP" \
@@ -652,6 +655,13 @@ do_run() {
 
     # Wait for bridge to finish
     sleep 2
+
+    # The playback tool can exit successfully with an incomplete capture.
+    if [[ ${#EMULATOR_ARGS[@]} -gt 0 ]] &&
+       ! grep -Fq "RFSoC playback complete: $NUM_MESSAGES windows, $NUM_MESSAGES replies" "$EMULATOR_LOG"; then
+        echo "ERROR: RFSoC playback did not complete all $NUM_MESSAGES requests" >&2
+        PLAYBACK_EXIT=1
+    fi
 
     # Cleanup
     cleanup_pids

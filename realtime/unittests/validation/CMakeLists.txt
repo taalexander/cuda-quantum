@@ -62,3 +62,14 @@ if (TARGET validation_app AND TARGET cudaq-realtime-bridge-udp)
       --bridge $<TARGET_FILE:cudaq-realtime-bridge-udp>)
   set_tests_properties(validation_app_udp_contract PROPERTIES TIMEOUT 30)
 endif()
+
+# RingClient uses CUDA types even with host-only buffers.
+if (TARGET cudaq-realtime)
+  add_executable(test_streaming_runner test_streaming_runner.cpp)
+  target_link_libraries(test_streaming_runner PRIVATE
+    GTest::gtest_main cudaq-realtime-handler-headers Threads::Threads)
+  target_link_options(test_streaming_runner PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-Wl,--no-as-needed>)
+  cudaq_gtest_discover_tests(test_streaming_runner
+    TEST_PREFIX "test_streaming_runner." PROPERTIES TIMEOUT 15)
+endif()
