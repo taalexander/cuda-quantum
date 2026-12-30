@@ -45,6 +45,10 @@ public:
   RingClient(const cudaq_ringbuffer_t &rings, std::uint32_t num_slots,
              std::optional<std::size_t> max_args = std::nullopt);
 
+  /// Check whether the transport has released the next local TX slot.
+  /// The caller must still respect the peer's slot reuse rules.
+  bool can_post() const { return load_flag(tx_flags(), tx_cursor_) == 0; }
+
   /// Frame a request into the next TX slot and publish it.  Returns false, with
   /// nothing published, when `args` is longer than `max_args()`.
   bool post(const RequestFields &fields, std::string_view args);
@@ -54,6 +58,12 @@ public:
   /// advances the TX cursor.
   std::uint8_t *next_request_slot();
   void publish_request();
+
+  /// Return the next response without waiting, or `nullptr` if it is not ready.
+  /// The slot stays claimed until `release_response()`.
+  const std::uint8_t *try_response() const {
+    return load_flag(rx_flags(), rx_cursor_) ? rx_slot() : nullptr;
+  }
 
   /// Wait up to `timeout` for the next RX slot.  Returns its first byte, or
   /// `nullptr` on timeout.  The slot stays claimed until `release_response()`.
@@ -80,6 +90,11 @@ private:
   std::uint8_t *tx_slot() const {
     return slot_data(reinterpret_cast<std::uint64_t>(rings_.tx_data_host),
                      tx_cursor_, rings_.tx_stride_sz);
+  }
+
+  const std::uint8_t *rx_slot() const {
+    return slot_data(reinterpret_cast<std::uint64_t>(rings_.rx_data_host),
+                     rx_cursor_, rings_.rx_stride_sz);
   }
 
   cudaq_ringbuffer_t rings_;
@@ -124,8 +139,7 @@ inline const std::uint8_t *
 RingClient::wait_response(std::chrono::milliseconds timeout) {
   if (!wait_for_flag(rx_flags(), rx_cursor_, timeout))
     return nullptr;
-  return slot_data(reinterpret_cast<std::uint64_t>(rings_.rx_data_host),
-                   rx_cursor_, rings_.rx_stride_sz);
+  return rx_slot();
 }
 
 inline void RingClient::release_response() {
