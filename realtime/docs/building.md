@@ -48,6 +48,8 @@ bash realtime/scripts/build_realtime.sh
 bash realtime/scripts/build_realtime.sh -c Debug -s
 ```
 
+For the streaming benchmarks, see [their README](../validation/streaming/README.md).
+
 ## Enable Holoscan Sensor Bridge Support
 
 [Holoscan Sensor Bridge](https://www.nvidia.com/en-us/technologies/holoscan-sensor-bridge/)

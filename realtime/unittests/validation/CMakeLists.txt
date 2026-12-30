@@ -62,3 +62,8 @@ if (TARGET validation_app AND TARGET cudaq-realtime-bridge-udp)
       --bridge $<TARGET_FILE:cudaq-realtime-bridge-udp>)
   set_tests_properties(validation_app_udp_contract PROPERTIES TIMEOUT 30)
 endif()
+
+# The streaming tool uses the two-process test server defined by unittests.
+if (CUDAQ_REALTIME_STREAMING_BENCHMARKS)
+  add_subdirectory("${CUDAQ_REALTIME_SOURCE_DIR}/validation/streaming" streaming)
+endif()
