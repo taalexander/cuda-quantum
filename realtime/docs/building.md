@@ -77,7 +77,8 @@ to install `DOCA` for your system.
 To build CUDA-Q Realtime with `HSB`, first, one needs to compile the `HSB` code.
 
 After cloning `HSB` from [GitHub](https://github.com/nvidia-holoscan/holoscan-sensor-bridge),
-build it with
+apply the [CUDA-Q Realtime patches](../patches/hsb/README.md) with `git apply`
+and build it with
 
 ```bash
 # HSB_DIR is the top-level directory of HSB source code 

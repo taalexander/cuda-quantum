@@ -1,0 +1,7 @@
+--- a/src/hololink/operators/gpu_roce_transceiver/gpu_roce_transceiver.cuh
++++ b/src/hololink/operators/gpu_roce_transceiver/gpu_roce_transceiver.cuh
+@@ -130,3 +130,3 @@
+     cqe64 = (struct mlx5_cqe64*)(cqe + ((out_ticket & cqe_mask) * DOCA_GPUNETIO_VERBS_CQE_SIZE));
+-    *stride = doca_gpu_dev_verbs_bswap32(cqe64->imm_inval_pkey) & 0xFFF;
++    *stride = doca_gpu_dev_verbs_bswap32(doca_gpu_dev_verbs_load_relaxed_sys_global((uint32_t*)&cqe64->imm_inval_pkey)) & 0xFFF;
+     return 0;
